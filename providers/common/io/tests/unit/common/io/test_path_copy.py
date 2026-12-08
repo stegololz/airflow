@@ -168,6 +168,40 @@ class TestPlanPrefixCopy:
         assert [item.relative_key for item in plan] == ["keep.txt"]
 
 
+class TestMatchNames:
+    def test_selects_the_named_keys_at_any_depth(self, memory_root):
+        _write(memory_root / "src", {"a.csv": b"1", "b.csv": b"2", "n/c.csv": b"3"})
+
+        plan = plan_prefix_copy(memory_root / "src", memory_root / "dst", match_names=["a.csv", "/n/c.csv"])
+
+        assert [item.relative_key for item in plan] == ["a.csv", "n/c.csv"]
+
+    def test_missing_names_raise_before_anything_is_copied(self, memory_root):
+        _write(memory_root / "src", {"a.csv": b"1", "sub/x.csv": b"2"})
+
+        with pytest.raises(FileNotFoundError, match=r"has no missing\.csv, sub$"):
+            copy_prefix(memory_root / "src", memory_root / "dst", match_names=["a.csv", "missing.csv", "sub"])
+
+        assert list_prefix(memory_root / "dst") == []
+
+    def test_missing_source_prefix_raises_for_names(self, memory_root):
+        with pytest.raises(FileNotFoundError, match="a.csv"):
+            copy_prefix(memory_root / "nothing", memory_root / "dst", match_names=["a.csv"])
+
+    def test_empty_names_copy_nothing(self, memory_root):
+        _write(memory_root / "src", {"a.csv": b"1"})
+
+        assert copy_prefix(memory_root / "src", memory_root / "dst", match_names=[]) == []
+
+    def test_rejects_glob_and_names_together(self, memory_root):
+        with pytest.raises(ValueError, match="match_glob or match_names, not both"):
+            plan_prefix_copy(memory_root, memory_root / "dst", match_glob="*", match_names=["a"])
+
+    def test_rejects_a_single_string(self, memory_root):
+        with pytest.raises(TypeError, match="not a string"):
+            plan_prefix_copy(memory_root, memory_root / "dst", match_names="a.csv")
+
+
 class TestCopyPrefix:
     def test_memory_to_local_and_back(self, memory_root, tmp_path):
         files = {"a.bin": bytes(range(256)) * 10, "n/b.txt": b"hello"}

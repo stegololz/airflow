@@ -90,6 +90,9 @@ class FileTransferOperator(BaseOperator):
         matches this glob, in the fsspec / GCS ``match_glob`` style: ``*`` stays
         within one path component, ``**`` crosses ``/`` (``"**/*.csv"`` matches at
         any depth).
+    :param match_names: Prefix only. Copy only these keys, given relative to ``src``
+        (``["a.csv", "2026/b.csv"]``). A name that is not an object under ``src`` fails the
+        task before anything is copied. Cannot be combined with ``match_glob``. Templated.
     :param keep_structure: Prefix only. Keep the relative key under ``dst``
         (default), or write every object directly under ``dst``.
     :param chunk_size: Bytes per chunk when the common.io helpers stream an object
@@ -115,6 +118,7 @@ class FileTransferOperator(BaseOperator):
         "dst",
         "source_conn_id",
         "match_glob",
+        "match_names",
         "source_storage_options",
         "destination_storage_options",
     )
@@ -129,6 +133,7 @@ class FileTransferOperator(BaseOperator):
         overwrite: bool | None = None,
         if_exists: IfExists | None = None,
         match_glob: str | None = None,
+        match_names: Sequence[str] | None = None,
         keep_structure: bool = True,
         chunk_size: int = DEFAULT_CHUNK_SIZE,
         source_storage_options: Mapping[str, Any] | None = None,
@@ -149,6 +154,7 @@ class FileTransferOperator(BaseOperator):
         self.if_exists = self._resolve_if_exists(overwrite, if_exists)
         self.overwrite = self.if_exists == "overwrite"
         self.match_glob = match_glob
+        self.match_names = match_names
         self.keep_structure = keep_structure
         self.chunk_size = chunk_size
         self.source_storage_options = source_storage_options
@@ -196,6 +202,7 @@ class FileTransferOperator(BaseOperator):
                 src,
                 dst,
                 match_glob=self.match_glob,
+                match_names=self.match_names,
                 if_exists=self.if_exists or "skip",
                 keep_structure=self.keep_structure,
                 chunk_size=self.chunk_size,
@@ -206,8 +213,10 @@ class FileTransferOperator(BaseOperator):
             self.log.info("Copied %d object(s) from %s to %s", len(self._copied), src, dst)
             return [str(item.destination) for item in self._copied]
 
-        if self.match_glob is not None or not self.keep_structure:
-            raise ValueError("match_glob and keep_structure only apply when src is a directory or prefix")
+        if self.match_glob is not None or self.match_names is not None or not self.keep_structure:
+            raise ValueError(
+                "match_glob, match_names and keep_structure only apply when src is a directory or prefix"
+            )
 
         source_fs, destination_fs = resolve_filesystems(
             src,

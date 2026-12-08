@@ -36,7 +36,7 @@ import posixpath
 import re
 import shutil
 import uuid
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, get_args
 
@@ -250,6 +250,7 @@ def plan_prefix_copy(
     dst: ObjectStoragePath,
     *,
     match_glob: str | None = None,
+    match_names: Collection[str] | None = None,
     keep_structure: bool = True,
     entries_filter: EntriesFilter | None = None,
     entries: Sequence[Mapping[str, Any]] | None = None,
@@ -263,6 +264,10 @@ def plan_prefix_copy(
     :param match_glob: Only keep keys whose path relative to ``src`` matches this glob.
         ``*`` stays within one path component and ``**`` crosses ``/`` (see
         :func:`compile_glob`).
+    :param match_names: Only keep these keys, given relative to ``src`` (``"a.csv"``,
+        ``"2026/b.csv"``). Every name must be an object under ``src``: a name that is not
+        listed raises ``FileNotFoundError`` before anything is written. Cannot be combined
+        with ``match_glob``.
     :param keep_structure: Keep the relative key under ``dst``. When false, each
         object is written as ``dst / <basename>``.
     :param entries_filter: Called once with the rows of the source listing; returns
@@ -272,8 +277,16 @@ def plan_prefix_copy(
     :param source_fs: Filesystem to list ``src`` with instead of the path's shared one.
     :raises ValueError: if two source keys would be written to the same destination key,
         or if a selected key has a ``.`` or ``..`` segment.
+    :raises FileNotFoundError: if a name in ``match_names`` is not an object under ``src``.
     """
+    if match_glob is not None and match_names is not None:
+        raise ValueError("Pass match_glob or match_names, not both")
+    if isinstance(match_names, str):
+        raise TypeError(
+            "match_names must be a collection of names, not a string; use match_glob for a pattern"
+        )
     glob = compile_glob(match_glob) if match_glob is not None else None
+    names = None if match_names is None else {name.lstrip("/") for name in match_names}
     prefix = _prefix_of(src)
     rows = list_prefix(src, fs=source_fs) if entries is None else list(entries)
     selected = list((entries_filter or _skip_unrepresentable)(rows))
@@ -287,6 +300,10 @@ def plan_prefix_copy(
             continue
         if glob is not None and not glob.fullmatch(rel):
             continue
+        if names is not None:
+            if rel not in names:
+                continue
+            names.discard(rel)
         # Object stores accept such keys, but joined onto a path they resolve outside src and dst.
         if any(part in (".", "..") for part in rel.split("/")):
             raise ValueError(f"Source key {name!r} has a '.' or '..' segment and cannot be copied safely")
@@ -298,6 +315,8 @@ def plan_prefix_copy(
             )
         owners[target] = rel
         plan.append(CopyItem(source=src / rel, destination=dst / target, relative_key=target))
+    if names:
+        raise FileNotFoundError(f"{src} has no {', '.join(sorted(names))}")
     return plan
 
 
@@ -469,6 +488,7 @@ def copy_prefix(
     dst: ObjectStoragePath,
     *,
     match_glob: str | None = None,
+    match_names: Collection[str] | None = None,
     if_exists: IfExists = "skip",
     keep_structure: bool = True,
     chunk_size: int = DEFAULT_CHUNK_SIZE,
@@ -507,7 +527,7 @@ def copy_prefix(
     options for each side's filesystem, such as server-side encryption settings;
     see :func:`resolve_filesystems`.
 
-    See :func:`plan_prefix_copy` for ``match_glob``, ``keep_structure`` and
+    See :func:`plan_prefix_copy` for ``match_glob``, ``match_names``, ``keep_structure`` and
     ``entries_filter``, and :func:`copy_object` for ``chunk_size`` and ``compression``.
     """
     if chunk_size <= 0:
@@ -524,6 +544,7 @@ def copy_prefix(
         src,
         dst,
         match_glob=match_glob,
+        match_names=match_names,
         keep_structure=keep_structure,
         entries_filter=entries_filter,
         source_fs=source_fs,

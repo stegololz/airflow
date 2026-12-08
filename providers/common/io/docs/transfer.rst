@@ -51,6 +51,9 @@ them directly. The path can come from ``airflow.sdk`` (Airflow 3) or ``airflow.i
 * ``match_glob`` follows fsspec and GCS ``match_glob``: ``*`` stays within one path component and
   ``**`` crosses ``/``. ``"*.csv"`` only matches top-level keys; ``"**/*.csv"`` matches them at
   any depth.
+* ``match_names`` selects keys by name instead of by pattern: only the listed keys, relative to the
+  source prefix, are copied, and a name that is not under the prefix raises ``FileNotFoundError``
+  before anything is written.
 * ``copy_object`` copies one object. Within one store it uses the filesystem's own copy; across
   stores it streams the object in chunks of ``chunk_size`` bytes.
 * ``compression`` (``copy_object`` and ``copy_prefix``) compresses each object while it is written,

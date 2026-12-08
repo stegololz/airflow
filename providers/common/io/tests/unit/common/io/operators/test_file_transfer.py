@@ -210,6 +210,7 @@ class TestFileTransferOperatorPrefix:
         kwargs = copy_prefix.call_args.kwargs
         assert kwargs == {
             "match_glob": "**/*.csv",
+            "match_names": None,
             "if_exists": "overwrite",
             "keep_structure": False,
             "chunk_size": 7,
@@ -231,7 +232,9 @@ class TestFileTransferOperatorPrefix:
         op = FileTransferOperator(task_id="t", src=f"{memory_prefix}/missing/", dst=f"file://{tmp_path}/out/")
         assert op.execute(context={}) == []
 
-    @pytest.mark.parametrize("kwargs", [{"match_glob": "*.csv"}, {"keep_structure": False}])
+    @pytest.mark.parametrize(
+        "kwargs", [{"match_glob": "*.csv"}, {"match_names": ["a.csv"]}, {"keep_structure": False}]
+    )
     def test_prefix_options_rejected_for_single_file(self, memory_prefix, kwargs):
         _write(memory_prefix, {"a.csv": b"1"})
         op = FileTransferOperator(
@@ -688,3 +691,39 @@ class TestFileTransferOperatorCompression:
             op.execute(context={})
 
         assert copy_prefix.call_args.kwargs["compression"] == "bz2"
+
+
+class TestFileTransferOperatorMatchNames:
+    def test_copies_only_the_named_keys(self, memory_prefix):
+        _write(memory_prefix, {"src/a.csv": b"1", "src/b.csv": b"2", "src/n/c.csv": b"3"})
+        op = FileTransferOperator(
+            task_id="t",
+            src=f"{memory_prefix}/src/",
+            dst=f"{memory_prefix}/dst/",
+            match_names=["a.csv", "n/c.csv"],
+        )
+
+        result = op.execute(context={})
+
+        assert sorted(result) == [
+            str(ObjectStoragePath(f"{memory_prefix}/dst/a.csv")),
+            str(ObjectStoragePath(f"{memory_prefix}/dst/n/c.csv")),
+        ]
+        assert not ObjectStoragePath(f"{memory_prefix}/dst/b.csv").exists()
+
+    def test_missing_name_fails_before_anything_is_copied(self, memory_prefix):
+        _write(memory_prefix, {"src/a.csv": b"1"})
+        op = FileTransferOperator(
+            task_id="t",
+            src=f"{memory_prefix}/src/",
+            dst=f"{memory_prefix}/dst/",
+            match_names=["a.csv", "missing.csv"],
+        )
+
+        with pytest.raises(FileNotFoundError, match="missing.csv"):
+            op.execute(context={})
+
+        assert not ObjectStoragePath(f"{memory_prefix}/dst/a.csv").exists()
+
+    def test_match_names_is_templated(self):
+        assert "match_names" in FileTransferOperator.template_fields

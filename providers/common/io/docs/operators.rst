@@ -68,6 +68,9 @@ true), the operator copies every object under it through the common.io prefix-co
 - ``match_glob`` - copy only keys whose path relative to ``src`` matches this glob (default: ``None``).
   As with GCS ``match_glob`` and fsspec, ``*`` stays within one path component and ``**`` crosses
   ``/``: ``"*.csv"`` matches top-level keys, ``"**/*.csv"`` matches at any depth
+- ``match_names`` - copy only these keys, given relative to ``src`` (``["a.csv", "2026/b.csv"]``).
+  A name that is not an object under ``src`` fails the task before anything is copied. It cannot be
+  combined with ``match_glob``
 - ``keep_structure`` - keep the relative keys under ``dst``, or write every object directly under it
   (default: ``True``)
 - ``chunk_size`` - bytes per chunk when an object is streamed between two stores (default: 8 MiB)
