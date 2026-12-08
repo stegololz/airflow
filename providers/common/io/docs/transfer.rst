@@ -53,6 +53,9 @@ them directly. The path can come from ``airflow.sdk`` (Airflow 3) or ``airflow.i
   any depth.
 * ``copy_object`` copies one object. Within one store it uses the filesystem's own copy; across
   stores it streams the object in chunks of ``chunk_size`` bytes.
+* ``compression`` (``copy_object`` and ``copy_prefix``) compresses each object while it is written,
+  with ``"gzip"``, ``"bz2"``, ``"lzma"`` or ``"xz"``. The destination key keeps its name. A compressed
+  object is always streamed, so within one store the filesystem's own copy is not used.
 
 A failed copy never leaves a partial object at the destination key: the key is either absent or
 still holds the object that was there before, so a retry with ``if_exists="skip"`` copies it again.

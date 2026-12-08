@@ -36,6 +36,9 @@ location to another. Parameters of the operator are:
   ``"fail"`` for a single file, ``"skip"`` for a prefix)
 - ``overwrite`` - backward-compatible alias: ``True`` is ``if_exists="overwrite"``, ``False`` is
   ``if_exists="fail"``
+- ``compression`` - compress each object while it is written: ``"gzip"``, ``"bz2"``, ``"lzma"`` or
+  ``"xz"`` (default: ``None``). The destination keeps its name, no extension is added, and the object
+  is always streamed, also within one store
 
 If the ``src`` and the ``dst`` are both on the same object storage, copy will be performed in the object storage.
 Otherwise the data will be streamed from the source to the destination.

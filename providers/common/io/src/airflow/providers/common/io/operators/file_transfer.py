@@ -25,6 +25,7 @@ from airflow.providers.common.io.path_copy import (
     copy_object,
     copy_prefix,
     resolve_filesystems,
+    validate_compression,
     validate_if_exists,
 )
 from airflow.providers.common.io.version_compat import AIRFLOW_V_3_0_PLUS
@@ -100,6 +101,9 @@ class FileTransferOperator(BaseOperator):
         filesystem, for example server-side encryption settings. Templated. A side
         with options gets a filesystem of its own for this task, never the store
         shared by other tasks on the same connection.
+    :param compression: Compress each object while it is written, with one of ``"gzip"``,
+        ``"bz2"``, ``"lzma"`` or ``"xz"``. Destination keys keep their names (no extension is
+        added), and the object is always streamed, also within one store.
 
     .. seealso::
         For more information on how to use this operator, take a look at the guide:
@@ -129,12 +133,14 @@ class FileTransferOperator(BaseOperator):
         chunk_size: int = DEFAULT_CHUNK_SIZE,
         source_storage_options: Mapping[str, Any] | None = None,
         destination_storage_options: Mapping[str, Any] | None = None,
+        compression: str | None = None,
         **kwargs,
     ) -> None:
         super().__init__(**kwargs)
 
         if chunk_size <= 0:
             raise ValueError(f"chunk_size must be positive, got {chunk_size}")
+        validate_compression(compression)
 
         self.src = src
         self.dst = dst
@@ -147,6 +153,7 @@ class FileTransferOperator(BaseOperator):
         self.chunk_size = chunk_size
         self.source_storage_options = source_storage_options
         self.destination_storage_options = destination_storage_options
+        self.compression = compression
         self._copied: list[CopyItem] | None = None
 
     @staticmethod
@@ -194,6 +201,7 @@ class FileTransferOperator(BaseOperator):
                 chunk_size=self.chunk_size,
                 source_storage_options=self.source_storage_options,
                 destination_storage_options=self.destination_storage_options,
+                compression=self.compression,
             )
             self.log.info("Copied %d object(s) from %s to %s", len(self._copied), src, dst)
             return [str(item.destination) for item in self._copied]
@@ -208,7 +216,9 @@ class FileTransferOperator(BaseOperator):
             destination_storage_options=self.destination_storage_options,
         )
         has_options = source_fs is not None or destination_fs is not None
-        if has_options and self._names_directory(dst, destination_fs or dst.fs):
+        # ``ObjectStoragePath.copy`` can neither take options nor compress, so the helpers copy.
+        through_helpers = has_options or self.compression is not None
+        if through_helpers and self._names_directory(dst, destination_fs or dst.fs):
             # As ``src.copy`` does, a directory receives the file under its own name.
             dst = dst / src.name
         if_exists = self.if_exists or "fail"
@@ -223,7 +233,7 @@ class FileTransferOperator(BaseOperator):
                     return None
                 raise ValueError(f"Destination {dst} already exists")
 
-        if not has_options and self._names_directory(dst, dst.fs):
+        if not through_helpers and self._names_directory(dst, dst.fs):
             # ``ObjectStoragePath.copy`` picks the key inside the directory per backend.
             src.copy(dst)
             return None
@@ -233,7 +243,14 @@ class FileTransferOperator(BaseOperator):
         collector = get_hook_lineage_collector()
         collector.add_input_asset(context=src, uri=str(src))
         collector.add_output_asset(context=dst, uri=str(dst))
-        copy_object(src, dst, chunk_size=self.chunk_size, source_fs=source_fs, destination_fs=destination_fs)
+        copy_object(
+            src,
+            dst,
+            chunk_size=self.chunk_size,
+            source_fs=source_fs,
+            destination_fs=destination_fs,
+            compression=self.compression,
+        )
         return None
 
     @staticmethod

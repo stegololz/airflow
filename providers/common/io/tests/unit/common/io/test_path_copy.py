@@ -17,6 +17,9 @@
 from __future__ import annotations
 
 import ast
+import bz2
+import gzip
+import lzma
 import uuid
 from pathlib import Path
 from unittest import mock
@@ -518,6 +521,86 @@ class TestObjectStoreWrites:
         key = fs._strip_protocol(str((dst / "big.bin").path))
         assert fs.cat_file(key) == PAYLOAD
         assert sorted(fs.store) == [key]
+        assert fs.discarded == []
+
+
+class TestCompression:
+    DECOMPRESS = {
+        "gzip": gzip.decompress,
+        "bz2": bz2.decompress,
+        "lzma": lzma.decompress,
+        "xz": lzma.decompress,
+    }
+
+    @pytest.mark.parametrize("compression", ["gzip", "bz2", "lzma", "xz"])
+    def test_copy_object_compresses_on_write_and_keeps_the_key(self, memory_root, tmp_path, compression):
+        _write(memory_root, {"src.csv": PAYLOAD})
+        dst = ObjectStoragePath(f"file://{tmp_path}/out/dst.csv")
+
+        copy_object(memory_root / "src.csv", dst, chunk_size=7, compression=compression)
+
+        assert self.DECOMPRESS[compression](dst.read_bytes()) == PAYLOAD
+        assert sorted(p.name for p in (tmp_path / "out").iterdir()) == ["dst.csv"]
+
+    def test_same_store_streams_instead_of_fs_copy(self, memory_root):
+        _write(memory_root, {"src.csv": b"abc"})
+        src = memory_root / "src.csv"
+        fs_type = type(src.fs)
+        with mock.patch.object(fs_type, "copy", autospec=True, side_effect=fs_type.copy) as fs_copy:
+            copy_object(src, memory_root / "dst.csv", compression="gzip")
+        # memory's ``mv`` of the temporary sibling is a copy too, but the source is never copied as is
+        assert not [call for call in fs_copy.call_args_list if call.args[1].endswith("/src.csv")]
+        assert gzip.decompress((memory_root / "dst.csv").read_bytes()) == b"abc"
+
+    def test_copy_prefix_compresses_every_object(self, memory_root, tmp_path):
+        files = {"a.csv": b"1" * 1000, "n/b.csv": b"2" * 10}
+        _write(memory_root / "src", files)
+        dst = ObjectStoragePath(f"file://{tmp_path}/out")
+
+        copied = copy_prefix(memory_root / "src", dst, compression="gzip")
+
+        assert sorted(item.relative_key for item in copied) == ["a.csv", "n/b.csv"]
+        assert {key: gzip.decompress(data) for key, data in _read_all(dst).items()} == files
+
+    @pytest.mark.parametrize("compression", ["zip", "snappy", "gz", ""])
+    def test_rejects_unknown_compression(self, memory_root, compression):
+        _write(memory_root, {"src.csv": b"1"})
+        with pytest.raises(ValueError, match="compression must be one of gzip, bz2, lzma, xz"):
+            copy_object(memory_root / "src.csv", memory_root / "dst.csv", compression=compression)
+        with pytest.raises(ValueError, match="compression must be one of"):
+            copy_prefix(memory_root, memory_root / "dst", compression=compression)
+        assert not (memory_root / "dst.csv").exists()
+
+    def test_failed_compressed_stream_is_discarded_on_an_object_store(self, memory_root, monkeypatch):
+        fs = _ObjectStoreFileSystem(skip_instance_cache=True)
+        conn_id = f"fake_s3_{uuid.uuid4().hex}"
+        attach(protocol="s3", conn_id=conn_id, fs=fs)
+        dst = ObjectStoragePath("s3://bucket/dst/big.bin", conn_id=conn_id)
+        _write(memory_root, {"big.bin": PAYLOAD})
+        fs.pipe_file(str(dst.path), b"previous")
+
+        def copyfileobj(reader, writer, length=0):
+            writer.write(reader.read(2000))
+            writer.flush()
+            raise OSError("simulated mid-copy failure")
+
+        monkeypatch.setattr(path_copy.shutil, "copyfileobj", copyfileobj)
+        with pytest.raises(OSError, match="simulated mid-copy failure"):
+            copy_object(memory_root / "big.bin", dst, compression="gzip")
+        key = fs._strip_protocol(str(dst.path))
+        assert fs.discarded == [key]
+        assert fs.cat_file(key) == b"previous"
+
+    def test_compressed_stream_is_published_on_an_object_store(self, memory_root):
+        fs = _ObjectStoreFileSystem(skip_instance_cache=True)
+        conn_id = f"fake_s3_{uuid.uuid4().hex}"
+        attach(protocol="s3", conn_id=conn_id, fs=fs)
+        dst = ObjectStoragePath("s3://bucket/dst/big.bin", conn_id=conn_id)
+        _write(memory_root, {"big.bin": PAYLOAD})
+
+        copy_object(memory_root / "big.bin", dst, compression="gzip")
+
+        assert gzip.decompress(fs.cat_file(fs._strip_protocol(str(dst.path)))) == PAYLOAD
         assert fs.discarded == []
 
 

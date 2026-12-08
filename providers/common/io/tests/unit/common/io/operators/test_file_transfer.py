@@ -17,6 +17,7 @@
 
 from __future__ import annotations
 
+import gzip
 import uuid
 from unittest import mock
 
@@ -67,7 +68,12 @@ def test_file_transfer_copy():
             ],
         )
         copy_object.assert_called_once_with(
-            source_path, target_path, chunk_size=DEFAULT_CHUNK_SIZE, source_fs=None, destination_fs=None
+            source_path,
+            target_path,
+            chunk_size=DEFAULT_CHUNK_SIZE,
+            source_fs=None,
+            destination_fs=None,
+            compression=None,
         )
         source_path.copy.assert_not_called()
 
@@ -209,6 +215,7 @@ class TestFileTransferOperatorPrefix:
             "chunk_size": 7,
             "source_storage_options": None,
             "destination_storage_options": None,
+            "compression": None,
         }
 
     def test_existing_keys_are_skipped_without_overwrite(self, memory_prefix):
@@ -493,6 +500,7 @@ class TestFileTransferOperatorSingleFileAtomic:
             chunk_size=DEFAULT_CHUNK_SIZE,
             source_fs=None,
             destination_fs=None,
+            compression=None,
         )
 
     def test_exact_key_is_copied(self, memory_prefix, tmp_path):
@@ -639,3 +647,44 @@ class TestPrepareTransfer:
 
         assert len(op.prepared_with) == 2
         assert op.dst == f"{memory_prefix}/dst/a.txt"
+
+
+class TestFileTransferOperatorCompression:
+    def test_rejects_unknown_compression(self):
+        with pytest.raises(ValueError, match="compression must be one of"):
+            FileTransferOperator(task_id="t", src="memory://a/x", dst="memory://b/x", compression="zip")
+
+    def test_single_file_is_compressed_to_the_exact_key(self, memory_prefix):
+        _write(memory_prefix, {"src/a.csv": b"payload"})
+        op = FileTransferOperator(
+            task_id="t",
+            src=f"{memory_prefix}/src/a.csv",
+            dst=f"{memory_prefix}/dst/a.csv",
+            compression="gzip",
+        )
+
+        assert op.execute(context={}) is None
+
+        assert gzip.decompress(ObjectStoragePath(f"{memory_prefix}/dst/a.csv").read_bytes()) == b"payload"
+
+    def test_single_file_into_a_directory_is_compressed_under_its_own_name(self, memory_prefix):
+        _write(memory_prefix, {"src/a.csv": b"payload"})
+        op = FileTransferOperator(
+            task_id="t", src=f"{memory_prefix}/src/a.csv", dst=f"{memory_prefix}/dst/", compression="gzip"
+        )
+
+        op.execute(context={})
+
+        assert gzip.decompress(ObjectStoragePath(f"{memory_prefix}/dst/a.csv").read_bytes()) == b"payload"
+
+    def test_prefix_forwards_compression(self, memory_prefix):
+        _write(memory_prefix, {"src/a.csv": b"1"})
+        op = FileTransferOperator(
+            task_id="t", src=f"{memory_prefix}/src/", dst=f"{memory_prefix}/dst/", compression="bz2"
+        )
+        with mock.patch(
+            "airflow.providers.common.io.operators.file_transfer.copy_prefix", autospec=True, return_value=[]
+        ) as copy_prefix:
+            op.execute(context={})
+
+        assert copy_prefix.call_args.kwargs["compression"] == "bz2"

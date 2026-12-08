@@ -50,6 +50,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "DEFAULT_CHUNK_SIZE",
+    "COMPRESSIONS",
     "CopyItem",
     "EntriesFilter",
     "IfExists",
@@ -59,6 +60,7 @@ __all__ = [
     "list_prefix",
     "plan_prefix_copy",
     "resolve_filesystems",
+    "validate_compression",
     "validate_if_exists",
 ]
 
@@ -69,6 +71,10 @@ DEFAULT_CHUNK_SIZE = 8 * 1024 * 1024
 #: or fail before anything is copied.
 IfExists = Literal["skip", "overwrite", "fail"]
 _IF_EXISTS_VALUES: tuple[str, ...] = get_args(IfExists)
+
+#: Codecs ``compression`` accepts: fsspec's codecs from the standard library. Each wraps the
+#: destination writer without closing it, so the writer still publishes or discards the object.
+COMPRESSIONS: tuple[str, ...] = ("gzip", "bz2", "lzma", "xz")
 
 #: Callable that receives the rows of the one source listing and returns the rows to copy.
 #: Each row is a mapping with at least ``name``, ``size`` and ``type``.
@@ -111,6 +117,12 @@ def validate_if_exists(if_exists: str) -> None:
     """Raise ``ValueError`` unless ``if_exists`` is one of ``skip``, ``overwrite`` or ``fail``."""
     if if_exists not in _IF_EXISTS_VALUES:
         raise ValueError(f"if_exists must be one of {', '.join(_IF_EXISTS_VALUES)}; got {if_exists!r}")
+
+
+def validate_compression(compression: str | None) -> None:
+    """Raise ``ValueError`` unless ``compression`` is ``None`` or one of :data:`COMPRESSIONS`."""
+    if compression is not None and compression not in COMPRESSIONS:
+        raise ValueError(f"compression must be one of {', '.join(COMPRESSIONS)}; got {compression!r}")
 
 
 def compile_glob(pattern: str) -> re.Pattern[str]:
@@ -320,11 +332,21 @@ def _stream(
     destination_fs: AbstractFileSystem,
     target: str,
     chunk_size: int,
+    compression: str | None = None,
 ) -> None:
     with source_fs.open(source, "rb") as reader:
         writer = destination_fs.open(target, "wb")
         try:
-            shutil.copyfileobj(reader, writer, chunk_size)
+            if compression is None:
+                shutil.copyfileobj(reader, writer, chunk_size)
+            else:
+                from fsspec.compression import compr
+
+                # Closing the codec writes its trailer but leaves ``writer`` open, so the
+                # object is only published by ``writer.close`` below, as without compression.
+                compressed = compr[compression](writer, mode="wb")
+                shutil.copyfileobj(reader, compressed, chunk_size)
+                compressed.close()
             writer.close()
         except BaseException:
             _discard(writer)
@@ -339,6 +361,7 @@ def _copy_with_filesystems(
     chunk_size: int,
     *,
     same_store: bool,
+    compression: str | None = None,
 ) -> None:
     if dst.protocol not in _FLAT_PROTOCOLS:
         destination_fs.makedirs(posixpath.dirname(str(dst.path)), exist_ok=True)
@@ -346,10 +369,10 @@ def _copy_with_filesystems(
     if not _writes_in_place(dst):
         # Object store: the server-side copy is atomic, and a stream is published only
         # by its final ``close``; on failure it is discarded, so ``dst`` is left as it was.
-        if same_store:
+        if same_store and compression is None:
             source_fs.copy(str(src.path), target)
         else:
-            _stream(source_fs, str(src.path), destination_fs, target, chunk_size)
+            _stream(source_fs, str(src.path), destination_fs, target, chunk_size, compression)
         return
     if destination_fs.isdir(target):
         # A rename onto a directory would move the temporary object inside it.
@@ -361,10 +384,10 @@ def _copy_with_filesystems(
     # retry with ``if_exists="skip"`` never sees a truncated object at ``dst``.
     temp = _temp_path(target)
     try:
-        if same_store:
+        if same_store and compression is None:
             source_fs.copy(str(src.path), temp)
         else:
-            _stream(source_fs, str(src.path), destination_fs, temp, chunk_size)
+            _stream(source_fs, str(src.path), destination_fs, temp, chunk_size, compression)
         destination_fs.mv(temp, target)
     except BaseException:
         with contextlib.suppress(Exception):  # best effort, keep the original error
@@ -380,12 +403,17 @@ def copy_object(
     chunk_size: int = DEFAULT_CHUNK_SIZE,
     source_fs: AbstractFileSystem | None = None,
     destination_fs: AbstractFileSystem | None = None,
+    compression: str | None = None,
 ) -> None:
     """
     Copy one object to the exact key ``dst``.
 
     Within one store this is the filesystem's own copy. Across stores the object is
     streamed in chunks of ``chunk_size`` bytes.
+
+    With ``compression`` (one of :data:`COMPRESSIONS`, for example ``"gzip"``), the object
+    is compressed while it is written, also within one store, and ``dst`` keeps its name:
+    no extension is added.
 
     A failed copy leaves ``dst`` as it was: absent, or the object that was there
     before. It never leaves a partial object, so a retry with ``if_exists="skip"``
@@ -411,13 +439,28 @@ def copy_object(
     """
     if chunk_size <= 0:
         raise ValueError(f"chunk_size must be positive, got {chunk_size}")
+    validate_compression(compression)
     if source_fs is None and destination_fs is None:
-        _copy_with_filesystems(src, dst, src.fs, dst.fs, chunk_size, same_store=src.samestore(dst))
+        _copy_with_filesystems(
+            src,
+            dst,
+            src.fs,
+            dst.fs,
+            chunk_size,
+            same_store=src.samestore(dst),
+            compression=compression,
+        )
         return
     source_fs = source_fs or src.fs
     destination_fs = destination_fs or dst.fs
     _copy_with_filesystems(
-        src, dst, source_fs, destination_fs, chunk_size, same_store=source_fs is destination_fs
+        src,
+        dst,
+        source_fs,
+        destination_fs,
+        chunk_size,
+        same_store=source_fs is destination_fs,
+        compression=compression,
     )
 
 
@@ -432,6 +475,7 @@ def copy_prefix(
     entries_filter: EntriesFilter | None = None,
     source_storage_options: Mapping[str, Any] | None = None,
     destination_storage_options: Mapping[str, Any] | None = None,
+    compression: str | None = None,
 ) -> list[CopyItem]:
     """
     Copy every object under ``src`` to ``dst`` and return what was copied.
@@ -464,11 +508,12 @@ def copy_prefix(
     see :func:`resolve_filesystems`.
 
     See :func:`plan_prefix_copy` for ``match_glob``, ``keep_structure`` and
-    ``entries_filter``, and :func:`copy_object` for ``chunk_size``.
+    ``entries_filter``, and :func:`copy_object` for ``chunk_size`` and ``compression``.
     """
     if chunk_size <= 0:
         raise ValueError(f"chunk_size must be positive, got {chunk_size}")
     validate_if_exists(if_exists)
+    validate_compression(compression)
     source_fs, destination_fs = resolve_filesystems(
         src,
         dst,
@@ -498,6 +543,7 @@ def copy_prefix(
             chunk_size=chunk_size,
             source_fs=source_fs,
             destination_fs=destination_fs,
+            compression=compression,
         )
         copied.append(item)
     return copied
