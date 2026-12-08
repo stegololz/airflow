@@ -566,3 +566,76 @@ class TestFileTransferOperatorSingleFileAtomic:
         assert sorted(p.name for p in destination_root.iterdir()) == ["keep.txt"]
         assert op.execute(context={}) is None
         assert (destination_root / "a.bin").read_bytes() == payload
+
+
+class _TranslatingOperator(FileTransferOperator):
+    """A wrapper that keeps its own templated arguments, as the deprecated pair operators do."""
+
+    template_fields = ("source_dir", "file_name", "destination_dir")
+
+    def __init__(self, *, source_dir: str, file_name: str, destination_dir: str, **kwargs):
+        super().__init__(src=source_dir, dst=destination_dir, **kwargs)
+        self.source_dir = source_dir
+        self.file_name = file_name
+        self.destination_dir = destination_dir
+        self.prepared_with: list = []
+
+    def prepare_transfer(self, context):
+        self.prepared_with.append(context)
+        self.src = f"{self.source_dir}/{self.file_name}"
+        self.dst = f"{self.destination_dir}/{self.file_name}"
+
+
+class TestPrepareTransfer:
+    def test_execute_is_final(self):
+        assert getattr(FileTransferOperator.execute, "__final__", False) is True
+
+    def test_default_does_nothing(self):
+        op = FileTransferOperator(task_id="t", src="memory://a/x", dst="memory://b/x")
+
+        assert op.prepare_transfer(None) is None
+        assert (op.src, op.dst) == ("memory://a/x", "memory://b/x")
+
+    def test_execute_copies_what_prepare_transfer_mapped(self, memory_prefix):
+        (ObjectStoragePath(f"{memory_prefix}/src") / "a.txt").write_bytes(b"payload")
+        context = {"ds": "2026-12-08"}
+        op = _TranslatingOperator(
+            task_id="t",
+            source_dir=f"{memory_prefix}/src",
+            file_name="a.txt",
+            destination_dir=f"{memory_prefix}/dst",
+        )
+
+        assert op.execute(context=context) is None
+
+        assert op.prepared_with == [context]
+        assert ObjectStoragePath(f"{memory_prefix}/dst/a.txt").read_bytes() == b"payload"
+
+    def test_openlineage_on_start_names_the_mapped_paths(self, memory_prefix):
+        op = _TranslatingOperator(
+            task_id="t",
+            source_dir="s3://in/2026",
+            file_name="a.csv",
+            destination_dir="gs://out/2026",
+        )
+
+        lineage = op.get_openlineage_facets_on_start()
+
+        assert op.prepared_with == [None]
+        assert [(d.namespace, d.name) for d in lineage.inputs] == [("s3://in", "2026/a.csv")]
+        assert [(d.namespace, d.name) for d in lineage.outputs] == [("gs://out", "2026/a.csv")]
+
+    def test_mapping_is_idempotent_across_lineage_and_execute(self, memory_prefix):
+        (ObjectStoragePath(f"{memory_prefix}/src") / "a.txt").write_bytes(b"payload")
+        op = _TranslatingOperator(
+            task_id="t",
+            source_dir=f"{memory_prefix}/src",
+            file_name="a.txt",
+            destination_dir=f"{memory_prefix}/dst",
+        )
+
+        op.get_openlineage_facets_on_start()
+        op.execute(context={})
+
+        assert len(op.prepared_with) == 2
+        assert op.dst == f"{memory_prefix}/dst/a.txt"

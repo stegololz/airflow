@@ -18,7 +18,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, final
 
 from airflow.providers.common.io.path_copy import (
     DEFAULT_CHUNK_SIZE,
@@ -164,7 +164,23 @@ class FileTransferOperator(BaseOperator):
             )
         return if_exists  # type: ignore[return-value]
 
+    def prepare_transfer(self, context: Context | None) -> None:
+        """
+        Map the rendered fields of a subclass to this operator's arguments.
+
+        Called first by :meth:`execute` and by :meth:`get_openlineage_facets_on_start`, after the
+        templated fields are rendered, so a wrapper can translate its own templated arguments
+        (which may still be Jinja strings or ``XComArg`` objects in ``__init__``) into ``src``,
+        ``dst`` and the other arguments of this operator. ``execute`` itself is final.
+
+        It must be idempotent: it runs once for the OpenLineage start facets and once more
+        before the copy. ``context`` is ``None`` for the OpenLineage start facets, which are
+        extracted without a context. The default does nothing.
+        """
+
+    @final
     def execute(self, context: Context) -> list[str] | None:
+        self.prepare_transfer(context)
         src: ObjectStoragePath = self._get_path(self.src, self.source_conn_id)
         dst: ObjectStoragePath = self._get_path(self.dst, self.dst_conn_id)
 
@@ -239,6 +255,7 @@ class FileTransferOperator(BaseOperator):
     def get_openlineage_facets_on_start(self) -> OperatorLineage:
         from airflow.providers.openlineage.extractors import OperatorLineage
 
+        self.prepare_transfer(None)
         src: ObjectStoragePath = self._get_path(self.src, self.source_conn_id)
         dst: ObjectStoragePath = self._get_path(self.dst, self.dst_conn_id)
 

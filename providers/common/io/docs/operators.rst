@@ -110,3 +110,28 @@ an existing directory), it is written inside it under its own name, as without o
         source_conn_id="aws_default",
         destination_storage_options={"auto_mkdir": True},
     )
+
+Building on FileTransferOperator
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+``execute`` is final. An operator that keeps its own arguments, for example a deprecated transfer
+operator that now runs ``FileTransferOperator``, maps them to ``src``, ``dst`` and the other arguments in
+``prepare_transfer(context)``. It is called after the templated fields are rendered, first by
+``execute`` and by ``get_openlineage_facets_on_start`` (with ``context=None``), so the lineage names
+the paths that are copied. It must be idempotent. Do not map templated arguments in ``__init__``: there
+they can still be Jinja strings or ``XComArg`` objects.
+
+.. code-block:: python
+
+    class LocalToS3(FileTransferOperator):
+        template_fields = ("filename", "bucket", "key")
+
+        def __init__(self, *, filename: str, bucket: str, key: str, **kwargs):
+            super().__init__(src=filename, dst=key, **kwargs)
+            self.filename = filename
+            self.bucket = bucket
+            self.key = key
+
+        def prepare_transfer(self, context):
+            self.src = f"file://{self.filename}"
+            self.dst = f"s3://{self.bucket}/{self.key}"
