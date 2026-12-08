@@ -17,9 +17,11 @@
 # under the License.
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+import warnings
+from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, final
 
+from airflow.exceptions import AirflowProviderDeprecationWarning
 from airflow.providers.common.io.path_copy import (
     DEFAULT_CHUNK_SIZE,
     copy_object,
@@ -161,6 +163,7 @@ class FileTransferOperator(BaseOperator):
         self.destination_storage_options = destination_storage_options
         self.compression = compression
         self._copied: list[CopyItem] | None = None
+        self._previous_transfer: tuple[Callable[[Context], Any], str] | None = None
 
     @staticmethod
     def _resolve_if_exists(overwrite: bool | None, if_exists: str | None) -> IfExists | None:
@@ -191,9 +194,35 @@ class FileTransferOperator(BaseOperator):
         extracted without a context. The default does nothing.
         """
 
+    def keep_previous_transfer(
+        self, transfer: Callable[[Context], Any], *, reason: str, removal_release: str
+    ) -> None:
+        """
+        Run a deprecated wrapper's previous transfer instead of the copy, for one release.
+
+        Only for an argument of a deprecated wrapper that has no equivalent in this operator
+        or in the common.io helpers (AIP-132). Call it from :meth:`prepare_transfer`.
+        ``execute`` then raises an ``AirflowProviderDeprecationWarning`` built from ``reason``,
+        which must name the argument, and ``removal_release``, logs it, and calls
+        ``transfer(context)`` instead of copying. The OpenLineage start facets of such a run
+        are empty. List every use in the provider's migration guide.
+        """
+        message = (
+            f"{reason}, so {type(self).__name__} runs its previous transfer. "
+            f"That code path is removed in {removal_release}."
+        )
+        self._previous_transfer = (transfer, message)
+
     @final
     def execute(self, context: Context) -> list[str] | None:
+        self._previous_transfer = None
         self.prepare_transfer(context)
+        if self._previous_transfer is not None:
+            transfer, message = self._previous_transfer
+            warnings.warn(message, AirflowProviderDeprecationWarning, stacklevel=2)
+            self.log.warning("%s", message)
+            transfer(context)
+            return None
         src: ObjectStoragePath = self._get_path(self.src, self.source_conn_id)
         dst: ObjectStoragePath = self._get_path(self.dst, self.dst_conn_id)
 
@@ -281,7 +310,10 @@ class FileTransferOperator(BaseOperator):
     def get_openlineage_facets_on_start(self) -> OperatorLineage:
         from airflow.providers.openlineage.extractors import OperatorLineage
 
+        self._previous_transfer = None
         self.prepare_transfer(None)
+        if self._previous_transfer is not None:
+            return OperatorLineage()
         src: ObjectStoragePath = self._get_path(self.src, self.source_conn_id)
         dst: ObjectStoragePath = self._get_path(self.dst, self.dst_conn_id)
 

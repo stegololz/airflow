@@ -141,3 +141,10 @@ they can still be Jinja strings or ``XComArg`` objects.
         def prepare_transfer(self, context):
             self.src = f"file://{self.filename}"
             self.dst = f"s3://{self.bucket}/{self.key}"
+
+An argument of a deprecated wrapper that has no equivalent in ``FileTransferOperator`` or in the
+common.io helpers may keep the wrapper's previous code path for one release. ``prepare_transfer`` then
+calls ``keep_previous_transfer(transfer, reason=..., removal_release=...)``: ``execute`` raises an
+``AirflowProviderDeprecationWarning`` that names the argument and the release that removes the path,
+and runs ``transfer(context)`` instead of the copy. List every such argument in the provider's
+migration guide.
