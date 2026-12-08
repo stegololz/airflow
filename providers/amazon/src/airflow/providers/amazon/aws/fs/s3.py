@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import asyncio
+import importlib.util
 import logging
 from collections.abc import Callable
 from functools import partial
@@ -52,6 +53,26 @@ class SignError(Exception):
 S3_REQUEST_STORAGE_OPTIONS = frozenset(
     {"ACL", "BucketKeyEnabled", "ServerSideEncryption", "SSEKMSEncryptionContext", "SSEKMSKeyId"}
 )
+
+
+def is_s3fs_installed() -> bool:
+    """Whether ``s3://`` paths can be opened, which needs the ``s3fs`` extra."""
+    return importlib.util.find_spec("s3fs") is not None
+
+
+def build_upload_storage_options(*, encrypt: bool = False, acl_policy: str | None = None) -> dict[str, Any]:
+    """
+    Return the ``get_fs`` storage options matching ``S3Hook.load_file``'s ``encrypt`` and ``acl_policy``.
+
+    They let a deprecated transfer operator hand its upload settings to
+    ``FileTransferOperator`` as ``destination_storage_options``.
+    """
+    options: dict[str, Any] = {}
+    if encrypt:
+        options["ServerSideEncryption"] = "AES256"
+    if acl_policy:
+        options["ACL"] = acl_policy
+    return options
 
 
 def get_fs(conn_id: str | None, storage_options: dict[str, Any] | None = None) -> AbstractFileSystem:

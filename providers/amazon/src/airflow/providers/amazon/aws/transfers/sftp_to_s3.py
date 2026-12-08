@@ -17,6 +17,9 @@
 # under the License.
 from __future__ import annotations
 
+import glob
+import importlib.util
+import posixpath
 import warnings
 from collections.abc import Sequence
 from tempfile import NamedTemporaryFile
@@ -24,8 +27,11 @@ from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
 from airflow.exceptions import AirflowProviderDeprecationWarning
+from airflow.providers.amazon.aws.fs.s3 import build_upload_storage_options, is_s3fs_installed
 from airflow.providers.amazon.aws.hooks.s3 import S3Hook
-from airflow.providers.common.compat.sdk import BaseOperator
+from airflow.providers.amazon.aws.transfers.local_to_s3 import PREVIOUS_TRANSFER_REMOVAL
+from airflow.providers.common.io.operators.file_transfer import FileTransferOperator
+from airflow.providers.common.io.path_copy import resolve_filesystems
 from airflow.providers.ssh.hooks.ssh import SSHHook
 
 if TYPE_CHECKING:
@@ -37,9 +43,34 @@ if TYPE_CHECKING:
 SKIPPED_SAMPLE_SIZE = 10
 
 
-class SFTPToS3Operator(BaseOperator):
+def _has_sftp_filesystem() -> bool:
+    """Whether ``sftp://`` paths can be opened: the sftp provider registers them, through ``sshfs``."""
+    return (
+        importlib.util.find_spec("sshfs") is not None
+        and importlib.util.find_spec("airflow.providers.sftp") is not None
+    )
+
+
+class SFTPToS3Operator(FileTransferOperator):
     """
     Transfer files from an SFTP server to Amazon S3.
+
+    .. warning::
+        This operator is deprecated.
+        Use :class:`~airflow.providers.common.io.operators.file_transfer.FileTransferOperator`
+        with ``src="sftp:///<sftp_path>"`` and ``dst="s3://<s3_bucket>/<s3_key>"``; for several
+        files, ``src`` is the directory with a trailing ``/`` and ``match_glob`` selects the files.
+        This operator maps its arguments in ``prepare_transfer`` and runs ``FileTransferOperator``:
+        ``replace`` becomes ``if_exists``, a string ``sftp_filenames`` becomes ``match_glob``, a list
+        of ``sftp_filenames`` becomes ``match_names``, ``gzip`` becomes ``compression="gzip"``,
+        ``sftp_remote_host`` becomes the ``host`` source storage option, and ``encrypt`` and
+        ``acl_policy`` become ``destination_storage_options``. The file is streamed, whatever
+        ``use_temp_file`` says. Until apache-airflow-providers-amazon 10.0.0, and with a
+        deprecation warning, the operator keeps its previous transfer through ``SSHHook`` and
+        ``S3Hook`` for what ``FileTransferOperator`` cannot do: ``s3_filenames``,
+        ``fail_on_file_not_exist=False``, a relative ``sftp_path``, several files whose keys are
+        not ``s3_key`` followed by the file name under a ``/``, and an environment without the sftp
+        provider's ``sshfs`` extra or the amazon provider's ``s3fs`` extra.
 
     .. seealso::
         For more information on how to use this operator, take a look at the guide:
@@ -85,6 +116,7 @@ class SFTPToS3Operator(BaseOperator):
         "s3_filenames",
         "sftp_conn_id",
         "aws_conn_id",
+        "source_conn_id",
     )
 
     def __init__(
@@ -107,7 +139,21 @@ class SFTPToS3Operator(BaseOperator):
         s3_conn_id: str | None = None,
         **kwargs,
     ) -> None:
-        super().__init__(**kwargs)
+        warnings.warn(
+            "SFTPToS3Operator is deprecated. Use FileTransferOperator("
+            'src="sftp:///<sftp_path>", dst="s3://<s3_bucket>/<s3_key>", source_conn_id=<sftp_conn_id>, '
+            'dest_conn_id=<aws_conn_id>, if_exists="overwrite" if replace else "fail") from '
+            "airflow.providers.common.io.operators.file_transfer instead. For several files, end src "
+            'and dst with "/" and pass match_glob="<sftp_filenames>*", or match_names=<sftp_filenames> '
+            'for a list; pass compression="gzip" for gzip, '
+            'destination_storage_options={"ServerSideEncryption": "AES256", "ACL": <acl_policy>} '
+            'for encrypt and acl_policy, and source_storage_options={"host": <sftp_remote_host>} '
+            "for sftp_remote_host.",
+            AirflowProviderDeprecationWarning,
+            stacklevel=2,
+        )
+        # ``src`` and ``dst`` are set from the rendered fields in ``prepare_transfer``.
+        super().__init__(src=sftp_path, dst=s3_key, **kwargs)
         if s3_conn_id is not None:
             warnings.warn(
                 "The s3_conn_id parameter is deprecated. Use aws_conn_id instead.",
@@ -174,9 +220,118 @@ class SFTPToS3Operator(BaseOperator):
                     data, self.s3_bucket, s3_key, ExtraArgs=extra_args or None, Callback=self.log.info
                 )
 
-    def execute(self, context: Context) -> None:
+    def prepare_transfer(self, context: Context | None) -> None:
+        """Map the rendered fields to the ``FileTransferOperator`` arguments."""
         self.s3_key = self.get_s3_key(self.s3_key)
+        several = self._several_files() if self.sftp_filenames else None
+        if reason := self._find_reason_for_previous_transfer(several):
+            self.keep_previous_transfer(
+                self._transfer_with_hooks, reason=reason, removal_release=PREVIOUS_TRANSFER_REMOVAL
+            )
+            return
+        self.source_conn_id = self.sftp_conn_id
+        self.dst_conn_id = self.aws_conn_id
+        self.if_exists = "overwrite" if self.replace else "fail"
+        # The previous streaming upload (use_temp_file=False) never compressed.
+        self.compression = "gzip" if self.gzip and self.use_temp_file else None
+        self.source_storage_options = {"host": self.sftp_remote_host} if self.sftp_remote_host else None
+        self.destination_storage_options = (
+            build_upload_storage_options(encrypt=self.encrypt, acl_policy=self.acl_policy) or None
+        )
+        if several is None:
+            self.src = f"sftp://{self.sftp_path}"
+            self.dst = f"s3://{self.s3_bucket}/{self.s3_key}"
+            return
+        directory, key_prefix, match_glob, match_names = several
+        self.src = f"sftp://{directory}"
+        self.dst = f"s3://{self.s3_bucket}/{key_prefix}"
+        self.match_glob = match_glob
+        self.match_names = match_names
+        # The operator returned None for several files too, so it still pushes no XCom.
+        self.do_xcom_push = False
+        if context is not None and isinstance(self.sftp_filenames, str) and not self._source_exists():
+            # listdir failed on a missing directory; a prefix copy would copy nothing.
+            raise FileNotFoundError(f"SFTP directory {self.sftp_path} does not exist")
 
+    def _several_files(self) -> tuple[str, str, str | None, list[str] | None] | None:
+        """
+        Return the source directory, key prefix, glob and names of a several-file transfer.
+
+        The previous transfer read ``<sftp_path>/<file>`` for a string ``sftp_filenames`` and
+        ``<sftp_path><file>`` for a list, and wrote ``<s3_key><file>``. That is a prefix copy only
+        when every key is the key prefix (empty or ending in ``/``) followed by the file's path
+        relative to the source directory. ``None`` when it is not.
+        """
+        if not self.sftp_path.startswith("/") or not self.sftp_filenames:
+            return None
+        if isinstance(self.sftp_filenames, str):
+            directory = f"{self.sftp_path.rstrip('/')}/"
+            relative = None
+            match_glob: str | None = (
+                "*" if self.sftp_filenames == "*" else f"{glob.escape(self.sftp_filenames)}*"
+            )
+            key_prefix = self.s3_key
+        else:
+            paths = [f"{self.sftp_path}{name}" for name in self.sftp_filenames]
+            if any("//" in path for path in paths):
+                return None
+            common = posixpath.commonpath([posixpath.dirname(path) for path in paths])
+            directory = f"{common.rstrip('/')}/"
+            relative = [path[len(directory) :] for path in paths]
+            keys = [f"{self.s3_key}{name}" for name in self.sftp_filenames]
+            if not all(key.endswith(rel) for key, rel in zip(keys, relative)):
+                return None
+            prefixes = {key[: len(key) - len(rel)] for key, rel in zip(keys, relative)}
+            if len(prefixes) != 1:
+                return None
+            key_prefix = prefixes.pop()
+            match_glob = None
+        if (key_prefix and not key_prefix.endswith("/")) or "//" in key_prefix:
+            return None
+        return directory, key_prefix, match_glob, relative
+
+    def _find_reason_for_previous_transfer(
+        self, several: tuple[str, str, str | None, list[str] | None] | None
+    ) -> str | None:
+        """Return why ``FileTransferOperator`` cannot run this transfer, or ``None`` when it can."""
+        if not is_s3fs_installed():
+            return (
+                "The amazon provider's s3fs extra is not installed, which s3:// paths need "
+                "(pip install 'apache-airflow-providers-amazon[s3fs]')"
+            )
+        if not _has_sftp_filesystem():
+            return (
+                "apache-airflow-providers-sftp with its sshfs extra is not installed, which sftp:// "
+                "paths need (pip install 'apache-airflow-providers-sftp[sshfs]')"
+            )
+        if not self.sftp_path.startswith("/"):
+            return (
+                f"sftp_path={self.sftp_path!r} is relative: paramiko resolves it against the login "
+                "directory, which an sftp:// path cannot name"
+            )
+        multi = bool(self.sftp_filenames)
+        if not self.fail_on_file_not_exist and not isinstance(self.sftp_filenames, str):
+            return "fail_on_file_not_exist=False has no FileTransferOperator equivalent"
+        if (
+            multi
+            and self.s3_filenames
+            and (isinstance(self.s3_filenames, str) or not isinstance(self.sftp_filenames, str))
+        ):
+            return "s3_filenames (renaming the files) has no FileTransferOperator equivalent"
+        if multi and several is None:
+            return (
+                f"With sftp_filenames, the keys are s3_key={self.s3_key!r} followed by the file name, "
+                "which FileTransferOperator can only write when s3_key ends with '/' (or is empty) "
+                "and every file sits under one sftp_path directory"
+            )
+        return None
+
+    def _source_exists(self) -> bool:
+        src = self._get_path(self.src, self.source_conn_id)
+        source_fs, _ = resolve_filesystems(src, src, source_storage_options=self.source_storage_options)
+        return bool((source_fs or src.fs).exists(src.path))
+
+    def _transfer_with_hooks(self, context: Context | None = None) -> None:
         # SSHHook will handle a None/"" sftp_remote_host
         ssh_hook = SSHHook(ssh_conn_id=self.sftp_conn_id, remote_host=self.sftp_remote_host)
         s3_hook = S3Hook(self.aws_conn_id)

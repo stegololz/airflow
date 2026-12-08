@@ -37,6 +37,46 @@ SFTP to Amazon S3 transfer operator
 
 This operator loads data from a SFTP server to an Amazon S3 file.
 
+.. warning::
+
+    ``SFTPToS3Operator`` is deprecated. Use the common.io
+    :ref:`FileTransferOperator <howto/operator:FileTransferOperator>` instead, which the operator
+    now runs for you when it can. It needs the sftp provider with its ``sshfs`` extra
+    (``pip install 'apache-airflow-providers-sftp[sshfs]'``) and the amazon ``s3fs`` extra:
+
+    .. code-block:: python
+
+        from airflow.providers.common.io.operators.file_transfer import FileTransferOperator
+
+        # One file
+        FileTransferOperator(
+            task_id="sftp_to_s3",
+            src="sftp:///upload/report.csv",
+            dst="s3://my-bucket/reports/report.csv",
+            source_conn_id="ssh_default",
+            dest_conn_id="aws_default",
+            if_exists="overwrite",  # replace=True; "fail" is replace=False
+        )
+
+        # Every file of a directory whose name starts with "report_" (sftp_filenames="report_")
+        FileTransferOperator(
+            task_id="sftp_dir_to_s3",
+            src="sftp:///upload/",
+            dst="s3://my-bucket/reports/",
+            match_glob="report_*",
+            source_conn_id="ssh_default",
+            dest_conn_id="aws_default",
+            if_exists="fail",
+        )
+
+    ``sftp_remote_host`` becomes ``source_storage_options={"host": ...}``, ``encrypt`` and
+    ``acl_policy`` become ``destination_storage_options={"ServerSideEncryption": "AES256",
+    "ACL": ...}``, a list of ``sftp_filenames`` becomes ``match_names`` and ``gzip=True`` becomes
+    ``compression="gzip"``. The file is always streamed, so ``use_temp_file`` has no equivalent. Until
+    apache-airflow-providers-amazon 10.0.0, and with a deprecation warning, the operator keeps its
+    previous transfer for what ``FileTransferOperator`` cannot do; see
+    :ref:`howto/transfer:amazon:file-transfer-migration`.
+
 To get more information about this operator visit:
 :class:`~airflow.providers.amazon.aws.transfers.sftp_to_s3.SFTPToS3Operator`
 

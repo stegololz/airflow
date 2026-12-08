@@ -63,6 +63,9 @@ IGNORE_AIRFLOW_PROVIDER_DEPRECATION_WARNING: tuple[str, ...] = (
     "providers/google/tests/system/google/cloud/kubernetes_engine/example_kubernetes_engine_kueue.py",
     "providers/google/tests/system/google/cloud/kubernetes_engine/example_kubernetes_engine_resource.py",
     "providers/ibm/mq/tests/system/ibm/mq/example_dag_message_queue_trigger.py",
+    # AIP-132 (#78293): these system tests check the deprecated wrappers over FileTransferOperator.
+    "providers/amazon/tests/system/amazon/aws/example_local_to_s3.py",
+    "providers/amazon/tests/system/amazon/aws/example_sftp_to_s3.py",
     # Deprecated Operators/Hooks, which replaced by common.sql Operators/Hooks
 )
 

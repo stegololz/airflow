@@ -37,6 +37,32 @@ Local to Amazon S3 transfer operator
 
 This operator copies data from the local filesystem to an Amazon S3 file.
 
+.. warning::
+
+    ``LocalFilesystemToS3Operator`` is deprecated. Use the common.io
+    :ref:`FileTransferOperator <howto/operator:FileTransferOperator>` instead, which the operator
+    now runs for you when the amazon ``s3fs`` extra is installed
+    (``pip install 'apache-airflow-providers-amazon[s3fs]'``):
+
+    .. code-block:: python
+
+        from airflow.providers.common.io.operators.file_transfer import FileTransferOperator
+
+        FileTransferOperator(
+            task_id="local_to_s3",
+            src="/tmp/sample-txt.txt",
+            dst="s3://my-bucket/files/my-temp-file.txt",
+            dest_conn_id="aws_default",
+            if_exists="overwrite",  # replace=True; "fail" is replace=False
+            # encrypt=True and acl_policy; leave out what you do not set
+            destination_storage_options={"ServerSideEncryption": "AES256", "ACL": "private"},
+        )
+
+    ``gzip=True`` becomes ``compression="gzip"``, and ``dest_s3_extra_args`` becomes
+    ``destination_storage_options={"s3_additional_kwargs": {...}}``. Without ``s3fs``, the operator still uploads the file
+    with ``S3Hook.load_file`` until apache-airflow-providers-amazon 10.0.0, with a deprecation warning.
+    See :ref:`howto/transfer:amazon:file-transfer-migration`.
+
 To get more information about this operator visit:
 :class:`~airflow.providers.amazon.aws.transfers.local_to_s3.LocalFilesystemToS3Operator`
 

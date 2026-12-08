@@ -49,6 +49,19 @@ TEST_DAG_ID = "unit_tests_sftp_tos3_op"
 DEFAULT_DATE = timezone.datetime(2018, 1, 1)
 
 
+def make_operator(**kwargs) -> SFTPToS3Operator:
+    with pytest.warns(AirflowProviderDeprecationWarning, match="Use FileTransferOperator"):
+        return SFTPToS3Operator(**kwargs)
+
+
+def previous_transfer_warned():
+    """The previous transfer runs behind a warning that names the release removing it."""
+    return pytest.warns(
+        AirflowProviderDeprecationWarning,
+        match=r"runs its previous transfer\. That code path is removed in apache-airflow-providers-amazon 10\.0\.0",
+    )
+
+
 class TestSFTPToS3Operator:
     @pytest.fixture(autouse=True)
     def _ssh_default_allows_unknown_host(self, monkeypatch):
@@ -61,6 +74,16 @@ class TestSFTPToS3Operator:
         exactly what a deployment relying on the old default has to do.
         """
         monkeypatch.setenv("AIRFLOW_CONN_SSH_DEFAULT", "ssh://localhost/?no_host_key_check=true")
+
+    @pytest.fixture(autouse=True)
+    def _transfer_with_hooks(self):
+        """moto cannot serve s3fs (aiobotocore) in process, so these tests cover the previous transfer."""
+        with mock.patch(
+            "airflow.providers.amazon.aws.transfers.sftp_to_s3._has_sftp_filesystem",
+            autospec=True,
+            return_value=False,
+        ):
+            yield
 
     def setup_method(self):
         hook = SSHHook(ssh_conn_id="ssh_default")
@@ -110,7 +133,7 @@ class TestSFTPToS3Operator:
         assert s3_hook.check_for_bucket(self.s3_bucket)
 
         # get remote file to local
-        run_task = SFTPToS3Operator(
+        run_task = make_operator(
             s3_bucket=BUCKET,
             s3_key=S3_KEY,
             sftp_path=SFTP_PATH,
@@ -122,7 +145,8 @@ class TestSFTPToS3Operator:
         )
         assert run_task is not None
 
-        run_task.execute(None)
+        with previous_transfer_warned():
+            run_task.execute(None)
 
         # Check if object was created in s3
         objects_in_dest_bucket = conn.list_objects(Bucket=self.s3_bucket, Prefix=self.s3_key)
@@ -147,8 +171,8 @@ class TestSFTPToS3Operator:
         assert s3_hook.check_for_bucket(self.s3_bucket)
 
         if fail_on_file_not_exist:
-            with pytest.raises(FileNotFoundError):
-                SFTPToS3Operator(
+            with pytest.raises(FileNotFoundError), previous_transfer_warned():
+                make_operator(
                     s3_bucket=self.s3_bucket,
                     s3_key=self.s3_key,
                     sftp_path="/tmp/wrong_path.txt",
@@ -159,7 +183,7 @@ class TestSFTPToS3Operator:
                     dag=self.dag,
                 ).execute(None)
         else:
-            SFTPToS3Operator(
+            operator = make_operator(
                 s3_bucket=self.s3_bucket,
                 s3_key=self.s3_key,
                 sftp_path=self.sftp_path,
@@ -168,7 +192,9 @@ class TestSFTPToS3Operator:
                 fail_on_file_not_exist=fail_on_file_not_exist,
                 task_id="test_sftp_to_s3",
                 dag=self.dag,
-            ).execute(None)
+            )
+            with previous_transfer_warned():
+                operator.execute(None)
 
         conn.delete_object(Bucket=self.s3_bucket, Key=self.s3_key)
         conn.delete_bucket(Bucket=self.s3_bucket)
@@ -201,7 +227,7 @@ class TestSFTPToS3Operator:
         assert s3_hook.check_for_bucket(self.s3_bucket)
 
         # Execute with sftp_remote_host overriding the connection host to the same localhost
-        run_task = SFTPToS3Operator(
+        run_task = make_operator(
             s3_bucket=BUCKET,
             s3_key=S3_KEY,
             sftp_path=SFTP_PATH,
@@ -213,7 +239,8 @@ class TestSFTPToS3Operator:
         )
         assert run_task is not None
 
-        run_task.execute(None)
+        with previous_transfer_warned():
+            run_task.execute(None)
 
         # Check if object was created in s3
         objects_in_dest_bucket = conn.list_objects(Bucket=self.s3_bucket, Prefix=self.s3_key)
@@ -229,6 +256,15 @@ class TestSFTPToS3Operator:
 class TestSFTPToS3OperatorInit:
     """Unit tests for SFTPToS3Operator.__init__ that do not require an SSH server."""
 
+    def test_deprecation_warning_names_no_removal_version(self):
+        with pytest.warns(AirflowProviderDeprecationWarning) as warning_records:
+            SFTPToS3Operator(task_id="test_warning", s3_bucket=BUCKET, s3_key="key", sftp_path="/file.txt")
+
+        assert len(warning_records) == 1
+        message = str(warning_records[0].message)
+        assert message.startswith("SFTPToS3Operator is deprecated. Use FileTransferOperator(")
+        assert "removed" not in message
+
     @mock.patch.object(SFTPToS3Operator, "_upload_to_s3")
     @mock.patch("airflow.providers.amazon.aws.transfers.sftp_to_s3.SSHHook")
     @mock.patch("airflow.providers.amazon.aws.transfers.sftp_to_s3.S3Hook")
@@ -238,7 +274,7 @@ class TestSFTPToS3OperatorInit:
         mock_s3_hook = mock_s3_hook_class.return_value
         sftp_client = mock_ssh_hook_class.return_value.get_conn.return_value.open_sftp.return_value
         sftp_client.listdir.return_value = ["pre_one.txt", "xpre_two.txt", "pre_again_pre_.txt"]
-        operator = SFTPToS3Operator(
+        operator = make_operator(
             task_id="test_prefix",
             s3_bucket=BUCKET,
             s3_key="destination/",
@@ -248,7 +284,7 @@ class TestSFTPToS3OperatorInit:
             s3_filenames="new_",
         )
 
-        with mock.patch.object(operator.log, "warning") as mock_log_warning:
+        with mock.patch.object(operator.log, "warning") as mock_log_warning, previous_transfer_warned():
             operator.execute(None)
 
         assert mock_upload_to_s3.call_args_list == [
@@ -260,7 +296,8 @@ class TestSFTPToS3OperatorInit:
                 "destination/new_again_pre_.txt",
             ),
         ]
-        mock_log_warning.assert_called_once_with(mock.ANY, 1, "pre_", ["xpre_two.txt"], "")
+        # The first warning is the previous-transfer notice itself.
+        assert mock_log_warning.call_args_list[-1] == mock.call(mock.ANY, 1, "pre_", ["xpre_two.txt"], "")
 
     def test_s3_conn_id_deprecated(self):
         """s3_conn_id is a deprecated alias for aws_conn_id and must raise DeprecationWarning."""
@@ -274,15 +311,16 @@ class TestSFTPToS3OperatorInit:
                 sftp_conn_id=SFTP_CONN_ID,
                 s3_conn_id="my_legacy_conn",
             )
-        deprecation_warnings = [
-            w for w in caught if issubclass(w.category, AirflowProviderDeprecationWarning)
+        messages = [
+            str(w.message) for w in caught if issubclass(w.category, AirflowProviderDeprecationWarning)
         ]
-        assert len(deprecation_warnings) == 1
-        assert "s3_conn_id" in str(deprecation_warnings[0].message)
+        assert len(messages) == 2
+        assert "Use FileTransferOperator" in messages[0]
+        assert "s3_conn_id" in messages[1]
         assert op.aws_conn_id == "my_legacy_conn"
 
     def test_aws_conn_id_default(self):
-        """aws_conn_id defaults to 'aws_default' and no AirflowProviderDeprecationWarning is raised."""
+        """aws_conn_id defaults to 'aws_default' and only the operator itself is reported as deprecated."""
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
             op = SFTPToS3Operator(
@@ -292,10 +330,11 @@ class TestSFTPToS3OperatorInit:
                 sftp_path=SFTP_PATH,
                 sftp_conn_id=SFTP_CONN_ID,
             )
-        deprecation_warnings = [
-            w for w in caught if issubclass(w.category, AirflowProviderDeprecationWarning)
+        messages = [
+            str(w.message) for w in caught if issubclass(w.category, AirflowProviderDeprecationWarning)
         ]
-        assert not deprecation_warnings
+        assert len(messages) == 1
+        assert "Use FileTransferOperator" in messages[0]
         assert op.aws_conn_id == "aws_default"
 
     @pytest.mark.parametrize(
@@ -315,7 +354,7 @@ class TestSFTPToS3OperatorInit:
     )
     def test_s3_upload_options(self, kwargs, expected):
         """replace/encrypt/gzip/acl_policy are stored and default to False/None."""
-        op = SFTPToS3Operator(
+        op = make_operator(
             task_id="test_options",
             s3_bucket=BUCKET,
             s3_key=S3_KEY,
@@ -339,7 +378,7 @@ class TestSFTPToS3OperatorInit:
     )
     def test_multi_file_params(self, sftp_filenames, s3_filenames):
         """sftp_filenames and s3_filenames are stored correctly."""
-        op = SFTPToS3Operator(
+        op = make_operator(
             task_id="test_multi",
             s3_bucket=BUCKET,
             s3_key=S3_KEY,
@@ -350,3 +389,255 @@ class TestSFTPToS3OperatorInit:
         )
         assert op.sftp_filenames == sftp_filenames
         assert op.s3_filenames == s3_filenames
+
+
+@mock.patch(
+    "airflow.providers.amazon.aws.transfers.sftp_to_s3._has_sftp_filesystem", autospec=True, return_value=True
+)
+class TestSFTPToS3OperatorRoutes:
+    """Which transfer runs, and how the arguments reach ``FileTransferOperator``."""
+
+    def test_execute_is_not_overridden(self, _):
+        assert "execute" not in SFTPToS3Operator.__dict__
+
+    @pytest.mark.parametrize(
+        ("kwargs", "reason"),
+        [
+            pytest.param({}, None, id="single-file"),
+            pytest.param({"sftp_filenames": "pre_", "s3_key": "dest/"}, None, id="prefix"),
+            pytest.param({"gzip": True}, None, id="gzip"),
+            pytest.param(
+                {"sftp_filenames": ["a.csv"], "s3_key": "dest/", "sftp_path": "/in/"}, None, id="list"
+            ),
+            pytest.param(
+                {"sftp_filenames": "pre_", "fail_on_file_not_exist": False, "s3_key": "dest/"},
+                None,
+                id="prefix-ignores-fail-on-file-not-exist",
+            ),
+            pytest.param(
+                {"sftp_filenames": "pre_", "s3_filenames": "new_", "s3_key": "dest/"},
+                "s3_filenames (renaming the files)",
+                id="rename-prefix",
+            ),
+            pytest.param(
+                {"sftp_filenames": ["a.csv"], "s3_filenames": ["b.csv"], "s3_key": "dest/"},
+                "s3_filenames (renaming the files)",
+                id="rename-list",
+            ),
+            pytest.param(
+                {"fail_on_file_not_exist": False}, "fail_on_file_not_exist=False", id="skip-missing"
+            ),
+            pytest.param(
+                {"sftp_path": "relative/file.csv"}, "sftp_path='relative/file.csv' is relative", id="relative"
+            ),
+            pytest.param(
+                {"sftp_filenames": "*", "s3_key": "dest"}, "s3_key='dest' followed by", id="key-no-slash"
+            ),
+            pytest.param(
+                {"sftp_filenames": ["a.csv"], "s3_key": "dest/pre_", "sftp_path": "/in/"},
+                "s3_key='dest/pre_' followed by",
+                id="list-key-no-slash",
+            ),
+        ],
+    )
+    def test_find_reason_for_previous_transfer(self, _, kwargs, reason):
+        operator = make_operator(
+            task_id="route",
+            **{"s3_bucket": BUCKET, "s3_key": S3_KEY, "sftp_path": SFTP_PATH, **kwargs},
+        )
+        operator.s3_key = operator.get_s3_key(operator.s3_key)
+        several = operator._several_files() if operator.sftp_filenames else None
+
+        found = operator._find_reason_for_previous_transfer(several)
+
+        if reason is None:
+            assert found is None
+        else:
+            assert reason in found
+
+    def test_find_reason_without_sftp_filesystem(self, mock_has_sftp_filesystem):
+        mock_has_sftp_filesystem.return_value = False
+        operator = make_operator(task_id="route", s3_bucket=BUCKET, s3_key=S3_KEY, sftp_path=SFTP_PATH)
+
+        assert "sshfs" in operator._find_reason_for_previous_transfer(None)
+
+    @mock.patch(
+        "airflow.providers.amazon.aws.transfers.sftp_to_s3.is_s3fs_installed",
+        autospec=True,
+        return_value=False,
+    )
+    def test_find_reason_without_s3fs(self, _, __):
+        operator = make_operator(task_id="route", s3_bucket=BUCKET, s3_key=S3_KEY, sftp_path=SFTP_PATH)
+
+        assert "s3fs" in operator._find_reason_for_previous_transfer(None)
+
+    @pytest.mark.parametrize(
+        ("kwargs", "expected"),
+        [
+            pytest.param(
+                {},
+                {
+                    "src": f"sftp://{SFTP_PATH}",
+                    "dst": f"s3://{BUCKET}/{S3_KEY}",
+                    "match_glob": None,
+                    "match_names": None,
+                    "if_exists": "fail",
+                    "compression": None,
+                    "source_storage_options": None,
+                    "destination_storage_options": None,
+                    "do_xcom_push": True,
+                },
+                id="single-file",
+            ),
+            pytest.param(
+                {"s3_key": f"s3://{BUCKET}/dest/", "sftp_path": "/source/", "sftp_filenames": "*"},
+                {
+                    "src": "sftp:///source/",
+                    "dst": f"s3://{BUCKET}/dest/",
+                    "match_glob": "*",
+                    "do_xcom_push": False,
+                },
+                id="all-files",
+            ),
+            pytest.param(
+                {"s3_key": "dest/", "sftp_path": "/source", "sftp_filenames": "pre[1]_"},
+                {"src": "sftp:///source/", "match_glob": "pre[[]1]_*"},
+                id="prefix-is-escaped",
+            ),
+            pytest.param(
+                {"s3_key": "", "sftp_path": "/source", "sftp_filenames": "*"},
+                {"dst": f"s3://{BUCKET}/"},
+                id="bucket-root",
+            ),
+            pytest.param(
+                {"s3_key": "dest/", "sftp_path": "/source/", "sftp_filenames": ["a.csv", "sub/b[1].csv"]},
+                {
+                    "src": "sftp:///source/",
+                    "dst": f"s3://{BUCKET}/dest/",
+                    "match_glob": None,
+                    "match_names": ["a.csv", "sub/b[1].csv"],
+                    "do_xcom_push": False,
+                },
+                id="list",
+            ),
+            pytest.param(
+                {"s3_key": "dest", "sftp_path": "/source", "sftp_filenames": ["/a.csv", "/b.csv"]},
+                {"src": "sftp:///source/", "dst": f"s3://{BUCKET}/dest/", "match_names": ["a.csv", "b.csv"]},
+                id="list-names-with-leading-slash",
+            ),
+            pytest.param({"replace": True}, {"if_exists": "overwrite"}, id="replace"),
+            pytest.param({"gzip": True}, {"compression": "gzip"}, id="gzip"),
+            pytest.param(
+                {"gzip": True, "use_temp_file": False},
+                {"compression": None},
+                id="gzip-was-ignored-when-streaming",
+            ),
+            pytest.param(
+                {"sftp_remote_host": "other-host"},
+                {"source_storage_options": {"host": "other-host"}},
+                id="remote-host",
+            ),
+            pytest.param(
+                {"encrypt": True, "acl_policy": "bucket-owner-full-control"},
+                {
+                    "destination_storage_options": {
+                        "ServerSideEncryption": "AES256",
+                        "ACL": "bucket-owner-full-control",
+                    }
+                },
+                id="encrypt-and-acl",
+            ),
+        ],
+    )
+    def test_prepare_transfer_maps_the_arguments(self, _, kwargs, expected):
+        operator = make_operator(
+            task_id="route",
+            **{
+                "s3_bucket": BUCKET,
+                "s3_key": S3_KEY,
+                "sftp_path": SFTP_PATH,
+                "sftp_conn_id": "my_sftp",
+                "aws_conn_id": "my_aws",
+                **kwargs,
+            },
+        )
+
+        operator.prepare_transfer(None)
+        operator.prepare_transfer(None)  # idempotent
+
+        assert operator._previous_transfer is None
+        assert operator.source_conn_id == "my_sftp"
+        assert operator.dst_conn_id == "my_aws"
+        assert {name: getattr(operator, name) for name in expected} == expected
+
+    @mock.patch.object(SFTPToS3Operator, "_transfer_with_hooks", autospec=True)
+    def test_execute_keeps_the_previous_transfer_with_a_named_warning(self, mock_transfer_with_hooks, _):
+        operator = make_operator(
+            task_id="route",
+            s3_bucket=BUCKET,
+            s3_key="dest/",
+            sftp_path="/source",
+            sftp_filenames="pre_",
+            s3_filenames="new_",
+        )
+
+        with previous_transfer_warned() as records:
+            assert operator.execute({}) is None
+
+        assert "s3_filenames (renaming the files) has no FileTransferOperator equivalent" in str(
+            records[0].message
+        )
+        mock_transfer_with_hooks.assert_called_once_with(operator, {})
+
+    @pytest.mark.parametrize("source_exists", [True, False])
+    @mock.patch.object(SFTPToS3Operator, "_source_exists", autospec=True)
+    @mock.patch(
+        "airflow.providers.common.io.operators.file_transfer.copy_prefix", autospec=True, return_value=[]
+    )
+    def test_execute_missing_directory_fails_before_the_copy(
+        self, mock_copy_prefix, mock_source_exists, _, source_exists
+    ):
+        mock_source_exists.return_value = source_exists
+        operator = make_operator(
+            task_id="route", s3_bucket=BUCKET, s3_key="dest/", sftp_path="/source", sftp_filenames="*"
+        )
+
+        if source_exists:
+            assert operator.execute({}) == []
+            mock_copy_prefix.assert_called_once()
+        else:
+            with pytest.raises(FileNotFoundError, match="/source"):
+                operator.execute({})
+            mock_copy_prefix.assert_not_called()
+
+    @mock.patch.object(SFTPToS3Operator, "_source_exists", autospec=True)
+    def test_openlineage_does_not_check_the_directory(self, mock_source_exists, _):
+        operator = make_operator(
+            task_id="route", s3_bucket=BUCKET, s3_key="dest/", sftp_path="/source", sftp_filenames="*"
+        )
+
+        lineage = operator.get_openlineage_facets_on_start()
+
+        mock_source_exists.assert_not_called()
+        assert [(d.namespace, d.name) for d in lineage.outputs] == [(f"s3://{BUCKET}", "dest")]
+
+    def test_openlineage_facets_on_start(self, _):
+        operator = make_operator(task_id="route", s3_bucket=BUCKET, s3_key=S3_KEY, sftp_path=SFTP_PATH)
+
+        lineage = operator.get_openlineage_facets_on_start()
+
+        assert [(d.namespace, d.name) for d in lineage.outputs] == [(f"s3://{BUCKET}", S3_KEY)]
+
+    def test_openlineage_facets_on_start_previous_transfer(self, _):
+        operator = make_operator(
+            task_id="route",
+            s3_bucket=BUCKET,
+            s3_key=S3_KEY,
+            sftp_path=SFTP_PATH,
+            fail_on_file_not_exist=False,
+        )
+
+        lineage = operator.get_openlineage_facets_on_start()
+
+        assert lineage.inputs == []
+        assert lineage.outputs == []
